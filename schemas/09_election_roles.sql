@@ -1,0 +1,2 @@
+ALTER TABLE elections ADD COLUMN IF NOT EXISTS voter_role_id BIGINT;
+ALTER TABLE elections ADD COLUMN IF NOT EXISTS candidate_role_id BIGINT;

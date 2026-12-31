@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.exampleenv
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.venv
+venv/
+tests/
+docs/
+README.md
+CONTRIBUTING.md

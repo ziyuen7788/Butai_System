@@ -1,0 +1,29 @@
+# ==========================================
+# Butai System 核心環境變數配置範本
+# ==========================================
+
+# 1. Discord 機器人憑證 (正式機與測試機必須完全隔離)
+DISCORD_TOKEN=your_discord_bot_token_here
+
+# 2. 測試伺服器 ID (正式部署時留空以同步全域指令)
+TEST_GUILD_ID=
+
+# 3. 核心最高核定層錨點 (Core Administrator DC 身分組 ID)
+CORE_ADMIN_ROLE_ID=
+
+# 4. 外部儲存連線字串 (PostgreSQL 與 Redis)
+DATABASE_URL=postgresql://user:password@host:5432/dbname
+REDIS_URL=redis://default:password@host:6379
+
+# 5. 六大審計日誌討論串 ID (Log Router 分流目標，填寫對應 Thread ID)
+LOG_THREAD_ID=
+LOG_ROLES_ID=
+LOG_AUDIT_ID=
+LOG_FINANCIAL_ID=
+LOG_MEMBER_ID=
+LOG_EVENTS_ID=
+
+# 6. AI 內容合規審查引擎配置 (選配，不填寫則 AI 審查外掛自動待命)
+AI_API_BASE_URL=https://groq.com
+AI_API_KEY=
+AI_MODEL_NAME=llama-3.3-70b-versatile

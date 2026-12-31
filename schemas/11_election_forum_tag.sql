@@ -1,0 +1,2 @@
+ALTER TABLE elections ADD COLUMN IF NOT EXISTS reg_forum_id BIGINT;
+ALTER TABLE elections ADD COLUMN IF NOT EXISTS reg_tag_name VARCHAR(64);
