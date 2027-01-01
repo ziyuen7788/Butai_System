@@ -51,7 +51,9 @@ async def _fetch_allowed_roles(bot, guild_id: int, command_name: str) -> list[in
     try:
         query = """
             SELECT role_id FROM rbac_permissions
-            WHERE guild_id = $1 AND command_name = $2 AND status = 'ACTIVE'
+            WHERE guild_id = $1
+              AND (command_name = $2 OR REPLACE(command_name, ' ', '_') = $2)
+              AND status = 'ACTIVE'
         """
         rows = await bot.db.fetch(query, guild_id, command_name)
         allowed_role_ids = [row["role_id"] for row in rows]
@@ -78,7 +80,7 @@ async def get_execution_authority_label(interaction: discord.Interaction, comman
 
     matched_roles: list[str] = []
     if command_name and getattr(interaction.client, "db", None):
-        clean_cmd = command_name.split()[-1].lstrip("/")
+        clean_cmd = command_name.lstrip("/").strip()
         allowed_ids = await _fetch_allowed_roles(interaction.client, interaction.guild.id, clean_cmd)
         for r in member.roles:
             if r.id in allowed_ids:
@@ -92,6 +94,12 @@ async def get_execution_authority_label(interaction: discord.Interaction, comman
     other_roles = [f"@{r.name}" for r in member.roles if not r.is_default()]
     return f"一般身分 ({(', '.join(other_roles)) if other_roles else '無'})"
 
+
+def get_command_rbac_key(command: discord.app_commands.Command | None) -> str | None:
+    """回傳指令實際使用的 RBAC 鍵；未受 RBAC 保護的指令回傳 None。"""
+    callback = getattr(command, "callback", None)
+    return getattr(callback, "__butai_rbac_key__", None)
+
 def require_core_admin() -> Callable[[T], T]:
     async def predicate(interaction: discord.Interaction) -> bool:
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -100,7 +108,13 @@ def require_core_admin() -> Callable[[T], T]:
             raise GovernanceAccessError("⛔ 權限不足：此操作僅限 Core Administrator DC 在客戶端內核定執行。")
         return True
 
-    return app_commands.check(predicate)
+    check = app_commands.check(predicate)
+
+    def decorator(func: T) -> T:
+        setattr(func, "__butai_core_admin__", True)
+        return check(func)
+
+    return decorator
 
 def require_rbac(command_name: str) -> Callable[[T], T]:
     async def predicate(interaction: discord.Interaction) -> bool:
@@ -121,4 +135,10 @@ def require_rbac(command_name: str) -> Callable[[T], T]:
             )
         return True
 
-    return app_commands.check(predicate)
+    check = app_commands.check(predicate)
+
+    def decorator(func: T) -> T:
+        setattr(func, "__butai_rbac_key__", command_name)
+        return check(func)
+
+    return decorator

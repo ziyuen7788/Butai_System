@@ -50,39 +50,48 @@ class HybridLockManager:
         deadline = loop.time() + (wait_timeout_ms / 1000.0)
 
         if self.redis and self._release_script:
-            acquired = False
+            acquired_redis = False
             try:
                 while True:
-                    is_set = await self.redis.set(full_key, lock_token, nx=True, px=ttl_ms)
+                    is_set = await self.redis.set(
+                        full_key, lock_token, nx=True, px=ttl_ms
+                    )
                     if is_set:
-                        acquired = True
+                        acquired_redis = True
                         break
                     if wait_timeout_ms <= 0 or loop.time() >= deadline:
                         raise LockAcquisitionError(error_msg)
                     await asyncio.sleep(random.uniform(0.01, 0.03))
-
-                yield
-                return
             except LockAcquisitionError:
                 raise
             except Exception as redis_err:
-                logger.error(f"⚠️ Redis 鎖服務異常，自動降級至 Postgres 顧問鎖: {redis_err}")
-            finally:
-                if acquired:
+                logger.error(
+                    f"⚠️ Redis 鎖服務異常，自動降級至 Postgres 顧問鎖: {redis_err}"
+                )
+                acquired_redis = False
+
+            if acquired_redis:
+                try:
+                    yield
+                finally:
                     try:
-                        await self._release_script(keys=[full_key], args=[lock_token])
+                        await self._release_script(
+                            keys=[full_key], args=[lock_token]
+                        )
                     except Exception:
                         pass
+                return
 
         if not self.db:
-            yield
-            return
+            raise RuntimeError("Redis 鎖不可用，且未設定 PostgreSQL 鎖池")
 
         lock_id = self._key_to_int64(full_key)
         async with self.db.acquire() as conn:
             async with conn.transaction():
                 while True:
-                    got_lock = await conn.fetchval("SELECT pg_try_advisory_xact_lock($1)", lock_id)
+                    got_lock = await conn.fetchval(
+                        "SELECT pg_try_advisory_xact_lock($1)", lock_id
+                    )
                     if got_lock:
                         break
                     if wait_timeout_ms <= 0 or loop.time() >= deadline:

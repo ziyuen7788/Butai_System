@@ -27,3 +27,7 @@ LOG_EVENTS_ID=
 AI_API_BASE_URL=https://groq.com
 AI_API_KEY=
 AI_MODEL_NAME=llama-3.3-70b-versatile
+
+# 7. 選舉選票 HMAC 密鑰（必填；請用 `openssl rand -hex 32` 產生高熵字串）
+# 正式環境不得留空或沿用範例值，且所有進行中的選舉期間不可更換，否則既有選票無法識別。
+ELECTION_HMAC_SECRET=

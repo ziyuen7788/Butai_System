@@ -168,7 +168,7 @@ class TicketCog(commands.Cog):
         app_commands.Choice(name="開啟並發送面板 (on)", value="on"),
         app_commands.Choice(name="關閉受理 (off)", value="off"),
     ])
-    @require_rbac("ticket")
+    @require_rbac("ticket channel")
     async def ticket_channel(
         self,
         interaction: discord.Interaction,

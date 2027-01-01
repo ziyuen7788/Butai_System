@@ -74,7 +74,7 @@ class PollCog(commands.Cog):
 
     @tasks.loop(minutes=5)
     async def dm_rate_limited_worker(self):
-        """防風控私信排程器：嚴格限制每 5 分鐘僅派發 20 則私信通知"""
+        """防風控私信排程器：嚴格限制每 5 分鐘僅派發 20 則私信通知（確認成功或永久無效才出隊）"""
         if not self.bot.db:
             return
         rows = await self.bot.db.fetch(
@@ -83,21 +83,24 @@ class PollCog(commands.Cog):
         if not rows:
             return
 
-        processed_ids = [r["id"] for r in rows]
-        await self.bot.db.execute("DELETE FROM poll_dm_queue WHERE id = ANY($1::bigint[])", processed_ids)
-
         for r in rows:
             guild = self.bot.get_guild(r["guild_id"])
             if not guild:
                 continue
             member = await get_or_fetch_member(guild, r["user_id"])
-            if member and not member.bot:
-                embed = discord.Embed(
-                    title="📢 鍵政大舞台｜新論壇提案投票通知",
-                    description=f"議題：**{r['thread_title']}**\n👉 [點擊前往論壇參與表決]({r['jump_url']})",
-                    color=discord.Color.blurple()
-                )
-                await SafeResponse.safe_dm(member, embed=embed)
+            if not member or member.bot:
+                # 成員已離開伺服器或為機器人帳號，屬於永久無效目標，直接出隊
+                await self.bot.db.execute("DELETE FROM poll_dm_queue WHERE id = $1", r["id"])
+                continue
+
+            embed = discord.Embed(
+                title="📢 鍵政大舞台｜新論壇提案投票通知",
+                description=f"議題：**{r['thread_title']}**\n👉 [點擊前往論壇參與表決]({r['jump_url']})",
+                color=discord.Color.blurple()
+            )
+            status = await SafeResponse.safe_dm(member, embed=embed, return_status=True)
+            if status in ("SENT", "FORBIDDEN"):
+                await self.bot.db.execute("DELETE FROM poll_dm_queue WHERE id = $1", r["id"])
 
     @dm_rate_limited_worker.before_loop
     async def before_dm_worker(self):

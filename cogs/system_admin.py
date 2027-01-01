@@ -8,9 +8,11 @@ from discord.ext import commands
 
 from core.guards import require_core_admin, is_core_admin, get_execution_authority_label
 from core.response import SafeResponse
+from core.rbac_audit import record_rbac_audit
+from core.rbac_migrations import migrate_legacy_rbac_keys
 
 class RBACApprovalView(discord.ui.View):
-    """持久化雙人複核按鈕卡片：機器人重啟後依然有效"""
+    """持久化 Core Admin 核定按鈕卡片：機器人重啟後依然有效"""
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -51,12 +53,14 @@ class RBACApprovalView(discord.ui.View):
                         return await SafeResponse.send(interaction, "⚠️ 此提案已處理過或不存在。", ephemeral=False)
 
                     auth_label = await get_execution_authority_label(interaction, "rbac")
-                    await conn.execute(
-                        """
-                        INSERT INTO rbac_audit_logs (guild_id, action, role_id, command_name, operator_id, authority_role)
-                        VALUES ($1, 'APPROVE', $2, $3, $4, $5)
-                        """,
-                        guild_id, role_id, command_name, interaction.user.id, auth_label
+                    await record_rbac_audit(
+                        conn,
+                        guild_id=guild_id,
+                        action="APPROVE",
+                        role_id=role_id,
+                        command_name=command_name,
+                        operator_id=interaction.user.id,
+                        authority_role=auth_label,
                     )
 
             if bot.redis:
@@ -85,11 +89,26 @@ class RBACApprovalView(discord.ui.View):
         parts = (embed.footer.text or "").split("|")
         if len(parts) == 3:
             guild_id, role_id, command_name = int(parts[0]), int(parts[1]), parts[2]
-            async with interaction.client.db.acquire() as conn:
-                await conn.execute(
-                    "DELETE FROM rbac_permissions WHERE guild_id = $1 AND role_id = $2 AND command_name = $3 AND status = 'PENDING'",
-                    guild_id, role_id, command_name
-                )
+            bot = interaction.client
+            async with bot.lock.acquire(f"rbac:reject:{guild_id}:{role_id}:{command_name}"):
+                async with bot.db.acquire() as conn:
+                    async with conn.transaction():
+                        deleted = await conn.fetch(
+                            "DELETE FROM rbac_permissions WHERE guild_id = $1 AND role_id = $2 AND command_name = $3 AND status = 'PENDING' RETURNING role_id, command_name",
+                            guild_id, role_id, command_name
+                        )
+                        if deleted:
+                            auth_label = await get_execution_authority_label(interaction, "rbac")
+                            for row in deleted:
+                                await record_rbac_audit(
+                                    conn,
+                                    guild_id=guild_id,
+                                    action="REJECT",
+                                    role_id=row["role_id"],
+                                    command_name=row["command_name"],
+                                    operator_id=interaction.user.id,
+                                    authority_role=auth_label,
+                                )
 
         embed.color = discord.Color.red()
         embed.add_field(name="核定狀態", value=f"❌ 已由 {interaction.user.mention} 駁回", inline=False)
@@ -98,15 +117,31 @@ class RBACApprovalView(discord.ui.View):
         await interaction.message.edit(embed=embed, view=self)
 
 class SystemAdminCog(commands.Cog):
-    """系統微核心管理：外掛動態選單熱重載與動態 RBAC 雙人複核"""
+    """系統微核心管理：外掛動態選單熱重載與動態 RBAC Core Admin 核定"""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
     async def cog_load(self) -> None:
         if self.bot.db:
-            with open("schemas/12_rbac_audit_role.sql", "r", encoding="utf-8") as f:
-                await self.bot.db.execute(f.read())
+            for schema_path in (
+                "schemas/12_rbac_audit_role.sql",
+                "schemas/21_rbac_key_migrations.sql",
+            ):
+                with open(schema_path, "r", encoding="utf-8") as f:
+                    await self.bot.db.execute(f.read())
+
+            # 將舊版授權鍵展開為葉節點鍵；群組型舊鍵以遷移紀錄確保只執行一次。
+            await migrate_legacy_rbac_keys(self.bot.db)
+
+            if self.bot.redis:
+                try:
+                    keys = await self.bot.redis.keys("rbac:active:*")
+                    if keys:
+                        await self.bot.redis.delete(*keys)
+                except Exception:
+                    pass
+
         self.bot.add_view(RBACApprovalView())
 
     @staticmethod
@@ -118,6 +153,35 @@ class SystemAdminCog(commands.Cog):
                 importlib.reload(mod)
                 reloaded_svcs.append(mod_name)
         return reloaded_svcs
+
+    async def _log_plugin_failure(
+        self, interaction: discord.Interaction, action_name: str, ext: str, err: Exception
+    ) -> None:
+        """當外掛熱重載或掛載失敗時，同步寫入審計日誌 (LOG_AUDIT_ID)"""
+        audit_val = os.getenv("LOG_AUDIT_ID", "").strip()
+        if not audit_val.isdigit():
+            return
+        cid = int(audit_val)
+        ch = interaction.guild.get_channel_or_thread(cid) if interaction.guild else None
+        if ch is None:
+            try:
+                ch = await self.bot.fetch_channel(cid)
+            except Exception:
+                return
+        if isinstance(ch, discord.Thread):
+            try:
+                await ch.join()
+            except discord.HTTPException:
+                pass
+        embed = discord.Embed(
+            title=f"🚨 外掛{action_name}失敗：`{ext}`",
+            description=f"• **操作者**：{interaction.user.mention} (`{interaction.user.id}`)\n• **錯誤詳情**：\n```py\n{err}\n```",
+            color=discord.Color.dark_red()
+        )
+        try:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
 
     # ==========================================
     # 即時動態自動選單 (Autocomplete Providers)
@@ -154,14 +218,13 @@ class SystemAdminCog(commands.Cog):
     async def all_commands_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        """即時掃描全系統所有斜線指令名稱（供 /rbac propose 與 revoke 點選）"""
+        """即時掃描全系統所有葉節點斜線指令名稱（排除群組外殼，確保與守門鍵 100% 一致）"""
         keyword = current.lower().lstrip("/").strip()
         cmd_names: set[str] = set()
 
         def walk(items):
             for item in items:
                 if isinstance(item, app_commands.Group):
-                    cmd_names.add(item.name)
                     walk(item.commands)
                 elif isinstance(item, app_commands.Command):
                     cmd_names.add(item.qualified_name)
@@ -188,8 +251,12 @@ class SystemAdminCog(commands.Cog):
         exts.append("cogs.system_admin")
         reloaded = []
         for ext in exts:
-            await self.bot.reload_extension(ext)
-            reloaded.append(ext.replace("cogs.", ""))
+            try:
+                await self.bot.reload_extension(ext)
+                reloaded.append(ext.replace("cogs.", ""))
+            except Exception as e:
+                await self._log_plugin_failure(interaction, "全部熱重載", ext, e)
+                return await SafeResponse.send(interaction, f"❌ 熱重載中斷於 `{ext}`：`{e}`", ephemeral=False)
         await self._sync_commands(interaction.guild)
         await SafeResponse.send(
             interaction,
@@ -210,6 +277,7 @@ class SystemAdminCog(commands.Cog):
             await self._sync_commands(interaction.guild)
             await SafeResponse.send(interaction, f"✅ 外掛 `{ext}` 與底層邏輯已完成熱重載並同步指令。", ephemeral=False)
         except Exception as e:
+            await self._log_plugin_failure(interaction, "熱重載", ext, e)
             await SafeResponse.send(interaction, f"❌ 熱重載失敗 `{ext}`：`{e}`", ephemeral=False)
 
     @plugin_group.command(name="load", description="動態掛載新外掛模組（自動掃描硬碟中尚未掛載的外掛）")
@@ -225,6 +293,7 @@ class SystemAdminCog(commands.Cog):
             await self._sync_commands(interaction.guild)
             await SafeResponse.send(interaction, f"✅ 成功掛載新外掛 `{ext}`。", ephemeral=False)
         except Exception as e:
+            await self._log_plugin_failure(interaction, "掛載", ext, e)
             await SafeResponse.send(interaction, f"❌ 掛載失敗 `{ext}`：`{e}`", ephemeral=False)
 
     @plugin_group.command(name="unload", description="動態卸載指定功能外掛（自動列出所有外掛選單）")
@@ -252,9 +321,9 @@ class SystemAdminCog(commands.Cog):
             await self.bot.tree.sync()
 
     # ==========================================
-    # 指令群組 2：動態指令授權與雙人複核 (/rbac)
+    # 指令群組 2：動態指令授權與 Core Admin 核定 (/rbac)
     # ==========================================
-    rbac_group = app_commands.Group(name="rbac", description="動態指令授權與雙人複核管理")
+    rbac_group = app_commands.Group(name="rbac", description="動態指令授權與核定管理")
 
     @rbac_group.command(name="propose", description="提案授權特定指令予指定身分組（自動列出所有指令選單）")
     @app_commands.describe(role="目標身分組", command_name="從選單點選要授權的指令名稱")
@@ -277,13 +346,22 @@ class SystemAdminCog(commands.Cog):
                     guild_id, role.id, clean_cmd, interaction.user.id
                 )
                 auth_label = await get_execution_authority_label(interaction, "rbac")
-                await conn.execute(
-                    """
-                    INSERT INTO rbac_audit_logs (guild_id, action, role_id, command_name, operator_id, authority_role)
-                    VALUES ($1, 'PROPOSE', $2, $3, $4, $5)
-                    """,
-                    guild_id, role.id, clean_cmd, interaction.user.id, auth_label
+                await record_rbac_audit(
+                    conn,
+                    guild_id=guild_id,
+                    action="PROPOSE",
+                    role_id=role.id,
+                    command_name=clean_cmd,
+                    operator_id=interaction.user.id,
+                    authority_role=auth_label,
                 )
+
+        # B5：當既有 ACTIVE 權限被重新提案降級回 PENDING 時，立即清除 Redis 舊快取
+        if getattr(self.bot, "redis", None):
+            try:
+                await self.bot.redis.delete(f"rbac:active:{guild_id}:{clean_cmd}")
+            except Exception:
+                pass
 
         embed = discord.Embed(
             title="⚖️ 動態指令權限授權提案",
@@ -377,12 +455,14 @@ class SystemAdminCog(commands.Cog):
                     guild_id, role.id, clean_cmd
                 )
                 auth_label = await get_execution_authority_label(interaction, "rbac")
-                await conn.execute(
-                    """
-                    INSERT INTO rbac_audit_logs (guild_id, action, role_id, command_name, operator_id, authority_role)
-                    VALUES ($1, 'REVOKE', $2, $3, $4, $5)
-                    """,
-                    guild_id, role.id, clean_cmd, interaction.user.id, auth_label
+                await record_rbac_audit(
+                    conn,
+                    guild_id=guild_id,
+                    action="REVOKE",
+                    role_id=role.id,
+                    command_name=clean_cmd,
+                    operator_id=interaction.user.id,
+                    authority_role=auth_label,
                 )
 
         if self.bot.redis:

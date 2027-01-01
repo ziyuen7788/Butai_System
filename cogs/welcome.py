@@ -24,11 +24,14 @@ class WelcomeGreetView(discord.ui.View):
 
         async with bot.lock.acquire(f"welcome:greet:{msg_id}:{user_id}", wait_timeout_ms=0):
             row = await bot.db.fetchrow(
-                "SELECT target_user_id, greeted_users, button_removed FROM welcome_messages WHERE message_id = $1",
+                "SELECT target_user_id, greeted_users, button_removed, expires_at FROM welcome_messages WHERE message_id = $1",
                 msg_id
             )
             if not row or row["button_removed"]:
                 return await SafeResponse.send(interaction, "⏳ 此歡迎按鈕已到期失效。", ephemeral=False)
+
+            if row["expires_at"] and datetime.now(timezone.utc) >= row["expires_at"]:
+                return await SafeResponse.send(interaction, "⏳ 此歡迎按鈕已超過有效期限。", ephemeral=False)
 
             if user_id == row["target_user_id"]:
                 return await SafeResponse.send(interaction, "😊 你就是本則歡迎卡片的主角喔！", ephemeral=False)
@@ -71,15 +74,23 @@ class WelcomeCog(commands.Cog):
         for row in rows:
             try:
                 ch = self.bot.get_channel(row["channel_id"]) or await self.bot.fetch_channel(row["channel_id"])
-                if ch:
-                    msg = await ch.fetch_message(row["message_id"])
-                    await msg.edit(view=None)
+                if not ch:
+                    continue
+                msg = await ch.fetch_message(row["message_id"])
+                await msg.edit(view=None)
+                await self.bot.db.execute(
+                    "UPDATE welcome_messages SET button_removed = TRUE WHERE message_id = $1",
+                    row["message_id"]
+                )
+            except discord.NotFound:
+                # 訊息已被手動刪除或頻道已不存在，標記為已清理避免重複查詢
+                await self.bot.db.execute(
+                    "UPDATE welcome_messages SET button_removed = TRUE WHERE message_id = $1",
+                    row["message_id"]
+                )
             except Exception:
+                # 暫時性網路或 API 錯誤，保留 button_removed = FALSE 留待下個週期重試
                 pass
-            await self.bot.db.execute(
-                "UPDATE welcome_messages SET button_removed = TRUE WHERE message_id = $1",
-                row["message_id"]
-            )
 
     @cleanup_expired_buttons.before_loop
     async def before_cleanup(self):

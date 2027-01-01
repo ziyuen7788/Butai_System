@@ -46,7 +46,7 @@ class BatchGovernanceCog(commands.Cog):
         remove_role="要移除的舊身分組（選填）",
         grace_period_days="豁免天數：加入未滿此天數的新成員將自動跳過（預設 7 天）"
     )
-    @require_rbac("batch_convert_roles")
+    @require_rbac("batch convert_roles")
     async def batch_convert_roles(
         self,
         interaction: discord.Interaction,
@@ -70,7 +70,7 @@ class BatchGovernanceCog(commands.Cog):
             ephemeral=False
         )
 
-        auth_label = await get_execution_authority_label(interaction, "batch_convert_roles")
+        auth_label = await get_execution_authority_label(interaction, "batch convert_roles")
         audit_reason = f"Batch governance by {interaction.user.id} | Role: {auth_label}"[:450]
         now = datetime.now(timezone.utc)
         grace_cutoff = now - timedelta(days=grace_period_days)
@@ -118,7 +118,7 @@ class BatchGovernanceCog(commands.Cog):
     featured_group = app_commands.Group(name="featured", description="論壇精華貼文輪播排除管理")
 
     @featured_group.command(name="exclude", description="將指定討論串排除於首頁精選輪播之外")
-    @require_rbac("featured_manage")
+    @require_rbac("featured exclude")
     async def featured_exclude(self, interaction: discord.Interaction, thread: discord.Thread, reason: str = "Manual exclusion"):
         async with self.bot.db.acquire() as conn:
             await conn.execute(
@@ -134,7 +134,7 @@ class BatchGovernanceCog(commands.Cog):
         await SafeResponse.send(interaction, f"✅ {msg}", ephemeral=False)
 
     @featured_group.command(name="include", description="將討論串移出排除名單，恢復精選輪播資格")
-    @require_rbac("featured_manage")
+    @require_rbac("featured include")
     async def featured_include(self, interaction: discord.Interaction, thread: discord.Thread):
         async with self.bot.db.acquire() as conn:
             await conn.execute(

@@ -11,6 +11,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from core.guards import GovernanceAccessError
+from core.election_secret import get_election_hmac_secret
 from core.redis_lock import HybridLockManager
 
 load_dotenv()
@@ -38,7 +39,37 @@ class ButaiBot(commands.Bot):
         self.redis: redis.Redis | None = None
         self.lock: HybridLockManager | None = None
 
+    async def _send_audit_error(self, title: str, detail: str) -> None:
+        """將機器人啟動或指令執行失敗詳細報錯同步寫入審計日誌 (LOG_AUDIT_ID)"""
+        audit_val = os.getenv("LOG_AUDIT_ID", "").strip()
+        if not audit_val.isdigit():
+            return
+        cid = int(audit_val)
+        ch = self.get_channel(cid)
+        if ch is None:
+            try:
+                ch = await self.fetch_channel(cid)
+            except Exception:
+                return
+        if isinstance(ch, discord.Thread):
+            try:
+                await ch.join()
+            except discord.HTTPException:
+                pass
+        embed = discord.Embed(
+            title=title,
+            description=detail[:3900],
+            color=discord.Color.dark_red()
+        )
+        try:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
     async def setup_hook(self) -> None:
+        # 選票雜湊必須使用獨立密鑰；缺失或仍為範例值時直接拒絕啟動。
+        get_election_hmac_secret()
+
         database_url = os.getenv("DATABASE_URL")
         if not database_url:
             raise RuntimeError("環境變數缺少 DATABASE_URL")
@@ -87,6 +118,10 @@ class ButaiBot(commands.Bot):
                 logger.info(f"🧩 成功掛載外掛模組: {extension_name}")
             except Exception as e:
                 logger.error(f"❌ 掛載外掛失敗 {extension_name}: {e}", exc_info=True)
+                await self._send_audit_error(
+                    f"🚨 機器人啟動掛載外掛失敗：{extension_name}",
+                    f"```py\n{e}\n```"
+                )
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -97,12 +132,21 @@ class ButaiBot(commands.Bot):
             msg = f"⏳ 指令冷卻中，請於 {error.retry_after:.1f} 秒後再試。"
         else:
             logger.error(f"指令執行發生未預期錯誤: {error}", exc_info=True)
+            cmd_name = interaction.command.qualified_name if interaction.command else "Unknown"
+            await self._send_audit_error(
+                f"🚨 機器人執行失敗：`/{cmd_name}`",
+                f"• **執行者**：{interaction.user.mention} (`{interaction.user.id}`)\n• **錯誤訊息**：\n```py\n{error}\n```"
+            )
             msg = "⚠️ 系統執行時發生內部錯誤，已記錄至日誌。"
 
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=False)
-        else:
-            await interaction.response.send_message(msg, ephemeral=False)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=False)
+            else:
+                await interaction.response.send_message(msg, ephemeral=False)
+        except discord.NotFound:
+            if interaction.channel:
+                await interaction.channel.send(msg)
 
     async def close(self) -> None:
         if self.db:
