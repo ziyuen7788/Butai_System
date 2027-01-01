@@ -150,8 +150,11 @@ class SystemAdminCog(commands.Cog):
         reloaded_svcs = []
         for mod_name, mod in list(sys.modules.items()):
             if mod_name.startswith("services.") and mod is not None:
-                importlib.reload(mod)
-                reloaded_svcs.append(mod_name)
+                try:
+                    importlib.reload(mod)
+                    reloaded_svcs.append(mod_name)
+                except ModuleNotFoundError:
+                    sys.modules.pop(mod_name, None)
         return reloaded_svcs
 
     async def _log_plugin_failure(

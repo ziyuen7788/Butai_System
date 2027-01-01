@@ -16,7 +16,7 @@
 1. **三層權限制度與動態 RBAC**：不得寫死身分組或使用者 ID。全系統管理指令依適用範圍分為三類：
    - **全伺服器管理指令**：一律掛載 `@require_rbac("<葉節點指令名稱>")`（例如 `@require_rbac("election_start")`）或 `@require_core_admin()`；鍵值不得使用父層、群組名稱、自訂別名或個人 ID。
    - **頻道層級治理指令（明確豁免 RBAC 表）**：如 `/channel_delete_msg`、`/channel_select_delete`，直接對齊 Discord 頻道進階權限覆寫（Channel Overwrites 中的 `Manage Messages`）進行頻道級判定，不額外受限於全域 RBAC 表。
-   - **公開／唯讀查詢指令（明確豁免 RBAC 表）**：如 `/config_status`、`/help`、`/ping`、`/points`、`/back_to_top`、`/election_list`、`/sticky_inspect`、`/poll_status`，允許全服成員查詢；若內含破壞性互動元件（如 `/config_status` 的一鍵重設選單），須在互動回調中強制驗證 `Core Administrator DC`。
+   - **公開／唯讀查詢指令（明確豁免 RBAC 表）**：如 `/config_status`、`/help`、`/ping`、`/points`、`/back_to_top`、`/election_list`、`/sticky_inspect`，允許全服成員查詢；若內含破壞性互動元件（如 `/config_status` 的一鍵重設選單），須在互動回調中強制驗證 `Core Administrator DC`。
 2. **高併發按鈕加鎖**：涉及投票、登記或狀態變更的按鈕必須使用 `async with interaction.client.lock.acquire(...)` 防止連點。
 3. **外掛零耦合**：`cogs/` 之間不得互相 `import`；跨模組連動優先透過 `services/`、`core/` 或 `bot.dispatch()`，不得依賴其他 cog 的內部實作。
 4. **分層純淨化**：`services/` 只能放純函式與商業規則，不得 `import discord`、`asyncpg`、`redis`，也不得進行網絡 I/O；Discord 適配留在 `cogs/`，跨模組基礎設施放在 `core/`。需要 Discord 型別的共用元件（例如日誌發送）不得放在 `services/`。

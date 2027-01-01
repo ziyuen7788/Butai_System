@@ -607,32 +607,96 @@ class AuditLoggerCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
-        if (
-            before.name == after.name
-            and before.position == after.position
-            and getattr(before, "topic", None) == getattr(after, "topic", None)
-            and before.overwrites == after.overwrites
-        ):
-            return
         now_utc = datetime.now(timezone.utc)
-        actor, _ = await self._lookup_audit_actor(after.guild, discord.AuditLogAction.channel_update, after.id)
         embed = discord.Embed(
             title="Channel Updated",
-            description=f"Channel {after.mention} has been modified.",
+            description=f"Channel {after.mention} has been modified with the following changes:",
             color=discord.Color.blurple(),
             timestamp=now_utc,
         )
+        changed = False
+
         if before.name != after.name:
-            embed.add_field(name="Name Change", value=f"• From: {before.name}\n• To: {after.name}", inline=False)
-        if getattr(before, "topic", None) != getattr(after, "topic", None):
             embed.add_field(
-                name="Topic Change",
-                value=f"• From: {getattr(before, 'topic', None) or 'None'}\n• To: {getattr(after, 'topic', None) or 'None'}"[:1024],
+                name="Name Change",
+                value=f"• From: `{before.name}`\n• To: `{after.name}`",
                 inline=False,
             )
+            changed = True
+
+        if before.position != after.position:
+            embed.add_field(
+                name="Position Change",
+                value=f"• From: `{before.position}`\n• To: `{after.position}`",
+                inline=True,
+            )
+            changed = True
+
+        b_topic = getattr(before, "topic", None)
+        a_topic = getattr(after, "topic", None)
+        if b_topic != a_topic:
+            embed.add_field(
+                name="Topic Change",
+                value=f"• From: {b_topic or 'None'}\n• To: {a_topic or 'None'}"[:1024],
+                inline=False,
+            )
+            changed = True
+
+        if before.category != after.category:
+            b_cat = before.category.name if before.category else "None"
+            a_cat = after.category.name if after.category else "None"
+            embed.add_field(
+                name="Category Change",
+                value=f"• From: `{b_cat}`\n• To: `{a_cat}`",
+                inline=True,
+            )
+            changed = True
+
+        if getattr(before, "slowmode_delay", 0) != getattr(after, "slowmode_delay", 0):
+            embed.add_field(
+                name="Slowmode Change",
+                value=f"• From: `{getattr(before, 'slowmode_delay', 0)}s`\n• To: `{getattr(after, 'slowmode_delay', 0)}s`",
+                inline=True,
+            )
+            changed = True
+
         if before.overwrites != after.overwrites:
-            embed.add_field(name="Permission Changes", value="頻道權限覆寫已更新", inline=False)
+            perm_lines = []
+            b_keys = set(before.overwrites.keys())
+            a_keys = set(after.overwrites.keys())
+            for k in a_keys - b_keys:
+                perm_lines.append(f"➕ 新增覆寫：{k.mention} (`{k.id}`)")
+            for k in b_keys - a_keys:
+                perm_lines.append(f"➖ 移除覆寫：{k.mention} (`{k.id}`)")
+            for k in b_keys & a_keys:
+                if before.overwrites[k] != after.overwrites[k]:
+                    allow_val, deny_val = after.overwrites[k].pair()
+                    perm_lines.append(f"✏️ 修改覆寫：{k.mention} (Allow: `{allow_val.value}` / Deny: `{deny_val.value}`)")
+            if perm_lines:
+                embed.add_field(name="Permission Changes", value="\n".join(perm_lines)[:1024], inline=False)
+                changed = True
+
+        if not changed:
+            return
+
+        # 僅比對 15 秒內的審計紀錄，避免純拖動頻道排序時誤抓到更早之前的舊操作者
+        actor = "頻道排序調整 / 系統自動"
+        try:
+            async for entry in after.guild.audit_logs(limit=3, action=discord.AuditLogAction.channel_update):
+                if entry.target and entry.target.id == after.id and (now_utc - entry.created_at).total_seconds() < 15:
+                    actor = f"{entry.user.mention}\n`{entry.user.id}`" if entry.user else "Unknown"
+                    break
+        except discord.Forbidden:
+            pass
+
         embed.add_field(name="Channel ID", value=f"`{after.id}`", inline=True)
+        embed.add_field(name="Guild", value=after.guild.name, inline=True)
+        embed.add_field(name="Guild ID", value=f"`{after.guild.id}`", inline=True)
+        embed.add_field(
+            name="Updated At",
+            value=f"{discord.utils.format_dt(now_utc, 'F')}\n({discord.utils.format_dt(now_utc, 'R')})",
+            inline=True,
+        )
         embed.add_field(name="執行者 (Actor)", value=actor, inline=True)
         self._apply_butai_footer(embed, after.guild)
         await self.dispatch_log("events", embed)

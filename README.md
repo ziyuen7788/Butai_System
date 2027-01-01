@@ -12,6 +12,15 @@
 
 > **選舉隱私邊界**：本系統的投票為「可反查假名制」，並非密碼學意義上的完全匿名。`ELECTION_HMAC_SECRET` 為啟動必填密鑰；持有密鑰與資料庫者仍可將選票關聯回選民。完整威脅模型與密鑰輪換限制見 [docs/ELECTION_PRIVACY.md](docs/ELECTION_PRIVACY.md)。
 
+## 📚 文件導覽
+
+- [貢獻者入門](docs/ONBOARDING.md)
+- [系統架構](docs/ARCHITECTURE.md)
+- [貢獻指南](CONTRIBUTING.md)
+- [維護者指南](docs/MAINTAINER_GUIDE.md)
+- [選舉隱私邊界](docs/ELECTION_PRIVACY.md)
+- [文件索引](docs/README.md)
+
 ## 🚀 快速開始
 
 ```bash
