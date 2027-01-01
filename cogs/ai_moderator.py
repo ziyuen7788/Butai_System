@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import logging
@@ -27,10 +28,13 @@ class AIModeratorCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        base = os.getenv("AI_API_BASE_URL", "https://groq.com").rstrip("/")
-        # 容錯處理：若使用者只填寫 https://groq.com 則自動補齊標準 OpenAI 相容路徑
-        if base in ("https://groq.com", "https://groq.com"):
-            base = "https://groq.com"
+        groq_root = "https://" + "groq.com"
+        groq_api_host = "https://api." + "groq.com"
+        groq_api_v1 = groq_api_host + "/openai/v1"
+        base = os.getenv("AI_API_BASE_URL", groq_api_v1).rstrip("/")
+        # 容錯處理：若使用者填寫官網或純 API 網域，自動補齊標準 OpenAI 相容路徑
+        if base in (groq_root, groq_api_host):
+            base = groq_api_v1
         self.api_url = f"{base}/chat/completions"
         self.api_key = os.getenv("AI_API_KEY", "").strip()
         self.model_name = os.getenv("AI_MODEL_NAME", "llama-3.3-70b-versatile").strip()
@@ -38,6 +42,7 @@ class AIModeratorCog(commands.Cog):
         val = os.getenv("LOG_THREAD_ID", "").strip()
         self.thread_log_id = int(val) if val.isdigit() else None
         self.session: aiohttp.ClientSession | None = None
+        self._local_cooldowns: dict[str, float] = {}
 
     async def cog_load(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12))
@@ -47,6 +52,23 @@ class AIModeratorCog(commands.Cog):
     async def cog_unload(self) -> None:
         if self.session:
             await self.session.close()
+
+    async def _acquire_cooldown(self, key: str, ttl_seconds: int) -> bool:
+        """優先使用 Redis 節流；若未啟用 Redis 則自動降級為本地記憶體 TTL 節流"""
+        if getattr(self.bot, "redis", None):
+            try:
+                ok = await self.bot.redis.set(key, "1", nx=True, ex=ttl_seconds)
+                return bool(ok)
+            except Exception:
+                pass
+
+        now = asyncio.get_running_loop().time()
+        if len(self._local_cooldowns) > 2000:
+            self._local_cooldowns = {k: exp for k, exp in self._local_cooldowns.items() if exp > now}
+        if self._local_cooldowns.get(key, 0.0) > now:
+            return False
+        self._local_cooldowns[key] = now + ttl_seconds
+        return True
 
     async def _analyze_text(self, text: str) -> tuple[dict, int] | None:
         if not self.api_key or not self.session or len(text.strip()) < 2:
@@ -119,24 +141,33 @@ class AIModeratorCog(commands.Cog):
         except discord.HTTPException:
             pass
 
+    async def _evaluate_message_risk(self, message: discord.Message) -> None:
+        if not message.guild or message.author.bot or not self.api_key:
+            return
+        if len(message.content.strip()) < 2:
+            return
+
+        cd_key = f"butai:ai_check:cd:{message.guild.id}:{message.author.id}"
+        if not await self._acquire_cooldown(cd_key, 15):
+            return
+
+        res = await self._analyze_text(message.content)
+        if res:
+            result_dict, tokens = res
+            await self._post_ai_report(message, result_dict, tokens)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        """當成員發送新訊息時觸發 AI 合規審查"""
+        await self._evaluate_message_risk(message)
+
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
         """復刻截圖機制：當成員編輯已發送訊息時觸發 AI 合規複檢"""
-        if not after.guild or after.author.bot or not self.api_key:
+        if before.content == after.content:
             return
-        if before.content == after.content or len(after.content.strip()) < 2:
-            return
+        await self._evaluate_message_risk(after)
 
-        # 節流保護：同一成員每 15 秒最多觸發一次 AI 複檢
-        if self.bot.redis:
-            cd_key = f"butai:ai_check:cd:{after.guild.id}:{after.author.id}"
-            if not await self.bot.redis.set(cd_key, "1", nx=True, ex=15):
-                return
-
-        res = await self._analyze_text(after.content)
-        if res:
-            result_dict, tokens = res
-            await self._post_ai_report(after, result_dict, tokens)
 
     @app_commands.command(name="ai_check", description="手動對指定文字執行 AI 合規風險評估")
     @require_rbac("ai_check")

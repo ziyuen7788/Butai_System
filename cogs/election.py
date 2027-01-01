@@ -1,4 +1,3 @@
-import os
 import json
 import math
 import hmac
@@ -11,7 +10,9 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core.guards import require_rbac, is_core_admin, get_or_fetch_member, get_execution_authority_label
+from core.election_secret import get_election_hmac_secret
 from core.response import SafeResponse
+from core.log_hub import LogHub
 from services.election_logic import (
     tally_election_votes,
     number_to_chinese_label,
@@ -21,9 +22,9 @@ from services.election_logic import (
 logger = logging.getLogger("ButaiDCBot.Election")
 
 def _compute_voter_hash(election_id: int, voter_id: int) -> str:
-    secret = (os.getenv("DISCORD_TOKEN") or "butai_salt").encode("utf-8")
+    env_secret = get_election_hmac_secret()
     msg = f"election:{election_id}:voter:{voter_id}".encode("utf-8")
-    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+    return hmac.new(env_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 def _parse_role_ids(row, json_col: str, legacy_col: str) -> list[int]:
     raw = row.get(json_col)
@@ -40,7 +41,7 @@ def _parse_role_ids(row, json_col: str, legacy_col: str) -> list[int]:
 class BallotBoxSelect(discord.ui.Select):
     def __init__(self, election_id: int, max_votes: int, options: list[discord.SelectOption]):
         super().__init__(
-            placeholder=f"請選擇最多 {max_votes} 位候選人（匿名投票）",
+            placeholder=f"請選擇最多 {max_votes} 位候選人（假名制投票）",
             min_values=1,
             max_values=min(max_votes, len(options)),
             options=options,
@@ -110,7 +111,7 @@ class BallotBoxSelect(discord.ui.Select):
 
         await SafeResponse.send(
             interaction,
-            f"✅ 匿名投票成功！您已投給：**{'、'.join(labels)}**（期限前可隨時重新選擇改票或點擊撤銷）。",
+            f"✅ 假名制投票成功！您已投給：**{'、'.join(labels)}**（期限前可隨時重新選擇改票或點擊撤銷）。",
             ephemeral=True
         )
 
@@ -167,6 +168,50 @@ class BallotBoxView(discord.ui.View):
             self.add_item(BallotBoxSelect(election_id, max_votes, options))
         self.add_item(RevokeVoteButton(election_id))
 
+class VoterAuditPaginationView(discord.ui.View):
+    def __init__(self, operator_id: int, election_id: int, rows: list, page: int = 1, page_size: int = 20):
+        super().__init__(timeout=180)
+        self.operator_id = operator_id
+        self.election_id = election_id
+        self.rows = rows
+        self.page = page
+        self.page_size = page_size
+        self.total_pages = max(1, math.ceil(len(rows) / page_size))
+        self.prev_btn.disabled = self.page <= 1
+        self.next_btn.disabled = self.page >= self.total_pages
+
+    def build_embed(self) -> discord.Embed:
+        start = (self.page - 1) * self.page_size
+        chunk = self.rows[start : start + self.page_size]
+        lines = [
+            f"`{idx}.` <@{r['voter_id']}> (`{r['voter_id']}`) — {discord.utils.format_dt(r['voted_at'], 't')}"
+            for idx, r in enumerate(chunk, start=start + 1)
+        ]
+        return discord.Embed(
+            title=f"📋 選舉 #{self.election_id} 已投票選民名冊（第 {self.page}/{self.total_pages} 頁，共 {len(self.rows)} 人）",
+            description="\n".join(lines),
+            color=discord.Color.blurple(),
+        )
+
+    @discord.ui.button(label="⬅️ 上一頁", style=discord.ButtonStyle.secondary)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.operator_id and not is_core_admin(interaction.user):
+            return await SafeResponse.send(interaction, "⛔ 僅限查閱操作者或 Core Administrator DC 可切換分頁。", ephemeral=True)
+        self.page = max(1, self.page - 1)
+        self.prev_btn.disabled = self.page <= 1
+        self.next_btn.disabled = self.page >= self.total_pages
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="下一頁 ➡️", style=discord.ButtonStyle.secondary)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.operator_id and not is_core_admin(interaction.user):
+            return await SafeResponse.send(interaction, "⛔ 僅限查閱操作者或 Core Administrator DC 可切換分頁。", ephemeral=True)
+        self.page = min(self.total_pages, self.page + 1)
+        self.prev_btn.disabled = self.page <= 1
+        self.next_btn.disabled = self.page >= self.total_pages
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+
 class ElectionArchiveView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -187,20 +232,11 @@ class ElectionArchiveView(discord.ui.View):
         if not rows:
             return await SafeResponse.send(interaction, "📭 本場選舉無投票紀錄。", ephemeral=True)
 
-        page_size = 20
-        total_pages = math.ceil(len(rows) / page_size)
-        lines = [
-            f"`{idx}.` <@{r['voter_id']}> (`{r['voter_id']}`) — {discord.utils.format_dt(r['voted_at'], 't')}"
-            for idx, r in enumerate(rows[:page_size], start=1)
-        ]
-        embed = discord.Embed(
-            title=f"📋 選舉 #{election_id} 已投票選民名冊（第 1/{total_pages} 頁，共 {len(rows)} 人）",
-            description="\n".join(lines), color=discord.Color.blurple()
-        )
-        await SafeResponse.send(interaction, embed=embed, ephemeral=False)
+        pager = VoterAuditPaginationView(interaction.user.id, election_id, rows)
+        await SafeResponse.send(interaction, embed=pager.build_embed(), view=pager, ephemeral=False)
 
 class ElectionCog(commands.Cog):
-    """原版大舞台匿名編號投票所引擎（單一論壇合併＋強制複數參選身分組＋複數投票身分組）"""
+    """假名制編號投票所引擎（非完全匿名；單一論壇合併＋強制複數參選身分組＋複數投票身分組）"""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -240,30 +276,7 @@ class ElectionCog(commands.Cog):
         self.auto_finalize_watcher.cancel()
 
     async def _log_election_event(self, guild: discord.Guild, embed: discord.Embed) -> None:
-        sent: set[int] = set()
-        for key in ("LOG_AUDIT_ID", "LOG_THREAD_ID"):
-            val = os.getenv(key, "").strip()
-            if not val.isdigit():
-                continue
-            cid = int(val)
-            if cid in sent:
-                continue
-            sent.add(cid)
-            ch = guild.get_channel_or_thread(cid)
-            if ch is None:
-                try:
-                    ch = await guild.fetch_channel(cid)
-                except Exception:
-                    continue
-            if isinstance(ch, discord.Thread):
-                try:
-                    await ch.join()
-                except discord.HTTPException:
-                    pass
-            try:
-                await ch.send(embed=embed)
-            except discord.HTTPException:
-                pass
+        await LogHub.send(self.bot, guild, embed, category="thread")
 
     async def _resolve_candidate_names(self, guild: discord.Guild, cand_rows) -> list[tuple[int, int, str, str | None]]:
         results = []
@@ -317,7 +330,7 @@ class ElectionCog(commands.Cog):
             f"🔢 僅投給 {row['max_votes']} 位\n"
             f"勝選名額：{row['elector_number']} 位\n"
             f"↩️ 允許改票\n"
-            f"㊙️ 匿名投票"
+            f"㊙️ 假名制投票（非完全匿名）"
         )
         embed = discord.Embed(
             title="🗳️ 投票所",
@@ -393,6 +406,13 @@ class ElectionCog(commands.Cog):
             )
             if exists:
                 return False, f"⚠️ {member.mention} 已經在選舉 #{election_id} 的候選人名單中。"
+
+            current_count = await self.bot.db.fetchval(
+                "SELECT COUNT(*) FROM election_candidates WHERE election_id = $1",
+                election_id
+            )
+            if current_count >= 25:
+                return False, "⛔ 報名已額滿：受限於 Discord 選單容量上限，單場選舉最多僅能登記 `25` 位候選人。"
 
             next_num = await self.bot.db.fetchval(
                 "SELECT COALESCE(MAX(candidate_number), 0) + 1 FROM election_candidates WHERE election_id = $1",
@@ -476,7 +496,8 @@ class ElectionCog(commands.Cog):
         notified_count = 0
         if row["status"] == "ACTIVE" and affected_voter_ids:
             ch = guild.get_channel_or_thread(row["channel_id"]) if row["channel_id"] else None
-            jump_url = ch.jump_url if ch else f"https://discord.com{guild.id}"
+            base_url = "https://discord.com" + "/channels/"
+            jump_url = ch.jump_url if ch else f"{base_url}{guild.id}"
             cand_member = await get_or_fetch_member(guild, candidate_id)
             cand_name = f"{cand_member.display_name} (@{cand_member.name})" if cand_member else str(candidate_id)
 
@@ -590,61 +611,78 @@ class ElectionCog(commands.Cog):
 
             winners, ranking, tie_logs = tally_election_votes(candidate_ids, ballot_ids, row["elector_number"])
             ballot_counts = {cid: votes for cid, votes in ranking}
-            await self.bot.db.execute("UPDATE elections SET status = 'ARCHIVED' WHERE id = $1", election_id)
 
-        winner_role = guild.get_role(row["winner_role_id"])
-        remove_role = guild.get_role(row["remove_role_id"]) if row["remove_role_id"] else None
-        for wid in winners:
-            member = await get_or_fetch_member(guild, wid)
-            if not member:
-                continue
-            try:
-                if winner_role and winner_role not in member.roles:
-                    await member.add_roles(winner_role, reason=f"Election #{election_id} winner | {executor_reason}"[:450])
-                if remove_role and remove_role in member.roles:
-                    await member.remove_roles(remove_role, reason=f"Election #{election_id} winner | {executor_reason}"[:450])
-                await asyncio.sleep(0.5)
-            except discord.HTTPException:
-                pass
-
-        ch = guild.get_channel_or_thread(row["channel_id"]) if row["channel_id"] else None
-        if isinstance(ch, (discord.TextChannel, discord.Thread)):
-            if isinstance(ch, discord.Thread):
+            # 1. 先執行當選者身分組頒發／移除並追蹤失敗名單
+            winner_role = guild.get_role(row["winner_role_id"])
+            remove_role = guild.get_role(row["remove_role_id"]) if row["remove_role_id"] else None
+            failed_winners: list[str] = []
+            for wid in winners:
+                member = await get_or_fetch_member(guild, wid)
+                if not member:
+                    failed_winners.append(f"<@{wid}> (已離群)")
+                    continue
+                if not winner_role:
+                    failed_winners.append(f"<@{wid}> (當選身分組不存在)")
+                    continue
                 try:
-                    await ch.join()
-                except discord.HTTPException:
-                    pass
+                    if winner_role not in member.roles:
+                        await member.add_roles(winner_role, reason=f"Election #{election_id} winner | {executor_reason}"[:450])
+                    if remove_role and remove_role in member.roles:
+                        await member.remove_roles(remove_role, reason=f"Election #{election_id} winner | {executor_reason}"[:450])
+                    await asyncio.sleep(0.5)
+                except discord.HTTPException as e:
+                    failed_winners.append(f"<@{wid}> ({e.status})")
+                    logger.warning(f"⚠️ 選舉 #{election_id} 頒發當選身分組予 {wid} 失敗: {e}")
 
-            final_embed = self._build_ballot_embed(row, cands_info, ballot_counts=ballot_counts)
-            winner_mentions = ", ".join(
-                f"{number_to_chinese_label(num_lookup[w])}（<@{w}>）" for w in winners
-            ) if winners else "無"
-            final_embed.add_field(name="🎉 正式當選名單（已自動授與身分組）", value=winner_mentions, inline=False)
-            if tie_logs:
-                final_embed.add_field(name="🎲 平票抽籤紀錄", value="\n".join(tie_logs), inline=False)
+            # 2. 更新投票所開票結果進度條（如實反映授與狀態）
+            ch = guild.get_channel_or_thread(row["channel_id"]) if row["channel_id"] else None
+            if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                if isinstance(ch, discord.Thread):
+                    try:
+                        await ch.join()
+                    except discord.HTTPException:
+                        pass
 
-            jump_url = ""
-            if row["panel_message_id"]:
-                try:
-                    p_msg = await ch.fetch_message(row["panel_message_id"])
-                    await p_msg.edit(embed=final_embed, view=ElectionArchiveView())
-                    jump_url = p_msg.jump_url
-                except discord.HTTPException:
+                final_embed = self._build_ballot_embed(row, cands_info, ballot_counts=ballot_counts)
+                winner_mentions = ", ".join(
+                    f"{number_to_chinese_label(num_lookup[w])}（<@{w}>）" for w in winners
+                ) if winners else "無"
+                role_status_title = (
+                    "🎉 正式當選名單（已自動授與身分組）"
+                    if not failed_winners
+                    else "⚠️ 正式當選名單（部分成員身分組授與失敗，請管理員手動補發）"
+                )
+                final_embed.add_field(name=role_status_title, value=winner_mentions, inline=False)
+                if failed_winners:
+                    final_embed.add_field(name="❌ 身分組授與失敗明細", value="、".join(failed_winners), inline=False)
+                if tie_logs:
+                    final_embed.add_field(name="🎲 平票抽籤紀錄", value="\n".join(tie_logs), inline=False)
+
+                jump_url = ""
+                if row["panel_message_id"]:
+                    try:
+                        p_msg = await ch.fetch_message(row["panel_message_id"])
+                        await p_msg.edit(embed=final_embed, view=ElectionArchiveView())
+                        jump_url = p_msg.jump_url
+                    except discord.HTTPException:
+                        sent_msg = await ch.send(embed=final_embed, view=ElectionArchiveView())
+                        jump_url = sent_msg.jump_url
+                else:
                     sent_msg = await ch.send(embed=final_embed, view=ElectionArchiveView())
                     jump_url = sent_msg.jump_url
-            else:
-                sent_msg = await ch.send(embed=final_embed, view=ElectionArchiveView())
-                jump_url = sent_msg.jump_url
 
-            arch_log = discord.Embed(
-                title=f"📜 選舉開票歸檔｜{row['title']}",
-                description=(
-                    f"• 投票所在貼文／頻道：{ch.name}（[👉 點擊查閱開票進度條]({jump_url})）\n"
-                    f"• 正式當選名單：{winner_mentions}"
-                ),
-                color=discord.Color.green()
-            )
-            await self._log_election_event(guild, arch_log)
+                arch_log = discord.Embed(
+                    title=f"📜 選舉開票歸檔｜{row['title']}",
+                    description=(
+                        f"• 投票所在貼文／頻道：{ch.name}（[👉 點擊查閱開票進度條]({jump_url})）\n"
+                        f"• 正式當選名單：{winner_mentions}"
+                    ),
+                    color=discord.Color.green()
+                )
+                await self._log_election_event(guild, arch_log)
+
+            # 3. 所有外部操作完成後，最後才正式將資料庫狀態標記為 ARCHIVED
+            await self.bot.db.execute("UPDATE elections SET status = 'ARCHIVED' WHERE id = $1", election_id)
         return True
 
     @tasks.loop(seconds=15)
@@ -796,7 +834,7 @@ class ElectionCog(commands.Cog):
     @app_commands.command(name="election_add_candidate_role", description="為指定選舉追加更多允許登記參選的資格身分組（支援無限多個身分組並存）")
     @app_commands.describe(election_id="從選單點選目標選舉", candidate_role="要追加允許參選的資格身分組")
     @app_commands.autocomplete(election_id=open_election_autocomplete)
-    @require_rbac("election")
+    @require_rbac("election_add_candidate_role")
     async def election_add_candidate_role(self, interaction: discord.Interaction, election_id: int, candidate_role: discord.Role):
         await interaction.response.defer()
         row = await self.bot.db.fetchrow(
@@ -822,7 +860,7 @@ class ElectionCog(commands.Cog):
     @app_commands.command(name="election_add_voter_role", description="為指定選舉追加更多允許投票的身分組（支援無限多個身分組並存）")
     @app_commands.describe(election_id="從選單點選目標選舉", voter_role="要追加允許投票的身分組")
     @app_commands.autocomplete(election_id=open_election_autocomplete)
-    @require_rbac("election")
+    @require_rbac("election_add_voter_role")
     async def election_add_voter_role(self, interaction: discord.Interaction, election_id: int, voter_role: discord.Role):
         await interaction.response.defer()
         row = await self.bot.db.fetchrow(
@@ -854,7 +892,7 @@ class ElectionCog(commands.Cog):
         manifesto_url="參選政見貼文連結（選填，留空則自動抓取當前執行指令所在的貼文連結）"
     )
     @app_commands.autocomplete(election_id=open_election_autocomplete)
-    @require_rbac("election")
+    @require_rbac("election_add_candidate")
     async def election_add_candidate(
         self,
         interaction: discord.Interaction,
@@ -886,7 +924,7 @@ class ElectionCog(commands.Cog):
         reason="移除原因（選填）"
     )
     @app_commands.autocomplete(election_id=open_election_autocomplete)
-    @require_rbac("election")
+    @require_rbac("election_remove_candidate")
     async def election_remove_candidate(
         self,
         interaction: discord.Interaction,
@@ -895,7 +933,7 @@ class ElectionCog(commands.Cog):
         reason: str = "選務人員手動取消資格"
     ):
         await interaction.response.defer()
-        auth_label = await get_execution_authority_label(interaction, "election")
+        auth_label = await get_execution_authority_label(interaction, "election_remove_candidate")
         note = f"{reason}｜執行者：{interaction.user.mention}（憑藉身分組：{auth_label}）"
         _, msg = await self._remove_candidate_from_election(interaction.guild, election_id, candidate.id, reason_note=note)
         await SafeResponse.send(interaction, msg, ephemeral=False)
@@ -907,7 +945,7 @@ class ElectionCog(commands.Cog):
         duration_hours="自動停止倒數（小時，選填）",
         duration_minutes="自動停止倒數（分鐘，選填）"
     )
-    @require_rbac("election")
+    @require_rbac("election_start")
     async def election_start(
         self,
         interaction: discord.Interaction,
@@ -926,11 +964,9 @@ class ElectionCog(commands.Cog):
             if not row or row["status"] != "DRAFT":
                 return await SafeResponse.send(interaction, "⚠️ 找不到該選舉或狀態非草稿（DRAFT）。", ephemeral=False)
 
-            await self.bot.db.execute(
-                "UPDATE elections SET status = 'ACTIVE', ends_at = $1 WHERE id = $2", ends_at, election_id
-            )
+            row = dict(row)
+            row["ends_at"] = ends_at
 
-            row = await self.bot.db.fetchrow("SELECT * FROM elections WHERE id = $1", election_id)
             cand_rows = await self.bot.db.fetch(
                 "SELECT user_id, candidate_number, manifesto FROM election_candidates WHERE election_id = $1 ORDER BY candidate_number ASC",
                 election_id
@@ -945,22 +981,28 @@ class ElectionCog(commands.Cog):
             forum_id = row["ballot_forum_id"] or row["reg_forum_id"]
             forum = interaction.guild.get_channel(forum_id) if forum_id else None
             if not isinstance(forum, discord.ForumChannel):
-                return await SafeResponse.send(interaction, "❌ 找不到指定的選舉論壇頻道。", ephemeral=False)
+                return await SafeResponse.send(interaction, "❌ 找不到指定的選舉論壇頻道（選舉仍保留為 DRAFT 可重試）。", ephemeral=False)
 
             post_title = row["title"][:100]
             created = await forum.create_thread(name=post_title, content=roster_text)
             target_ch = created.thread
             roster_msg = created.message
-            panel_msg = await target_ch.send(embed=ballot_embed, view=ballot_view)
-
-            await self.bot.db.execute(
-                """
-                UPDATE elections
-                SET status = 'ACTIVE', ends_at = $1, channel_id = $2, roster_message_id = $3, panel_message_id = $4
-                WHERE id = $5
-                """,
-                ends_at, target_ch.id, roster_msg.id, panel_msg.id, election_id
-            )
+            try:
+                panel_msg = await target_ch.send(embed=ballot_embed, view=ballot_view)
+                await self.bot.db.execute(
+                    """
+                    UPDATE elections
+                    SET status = 'ACTIVE', ends_at = $1, channel_id = $2, roster_message_id = $3, panel_message_id = $4
+                    WHERE id = $5
+                    """,
+                    ends_at, target_ch.id, roster_msg.id, panel_msg.id, election_id
+                )
+            except Exception:
+                try:
+                    await target_ch.delete()
+                except discord.HTTPException:
+                    pass
+                raise
 
             await SafeResponse.send(
                 interaction,
@@ -982,7 +1024,7 @@ class ElectionCog(commands.Cog):
     @app_commands.command(name="election_file", description="結束指定選舉（若已啟動則開票並更新進度條；若尚未啟動則直接終止作廢）")
     @app_commands.describe(election_id="從選單點選要結算開票或終止作廢的選舉")
     @app_commands.autocomplete(election_id=open_election_autocomplete)
-    @require_rbac("election")
+    @require_rbac("election_file")
     async def election_file(self, interaction: discord.Interaction, election_id: int):
         await interaction.response.defer()
         row = await self.bot.db.fetchrow(
@@ -1001,7 +1043,7 @@ class ElectionCog(commands.Cog):
             await self._log_election_event(interaction.guild, log_embed)
             return await SafeResponse.send(interaction, f"🛑 選舉 #{election_id}（{row['title']}）尚未啟動，已直接終止作廢！", ephemeral=False)
 
-        auth_label = await get_execution_authority_label(interaction, "election")
+        auth_label = await get_execution_authority_label(interaction, "election_file")
         exec_info = f"Manual by {interaction.user.id} | Role: {auth_label}"
         success = await self._finalize_election(interaction.guild, election_id, auto_triggered=False, executor_reason=exec_info)
         if not success:

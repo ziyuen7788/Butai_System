@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 from datetime import datetime, timezone
 import discord
@@ -11,12 +12,31 @@ from core.response import SafeResponse
 logger = logging.getLogger("ButaiDCBot.Economy")
 
 class EconomyCog(commands.Cog):
-    """社群貢獻與財政日誌積分系統（內建 Redis 防洗版與防重複按讚刷分護盾）"""
+    """社群貢獻與財政日誌積分系統（內建 Redis ＋ 無 Redis 記憶體雙層防洗版刷分護盾）"""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         val = os.getenv("LOG_FINANCIAL_ID", "").strip()
         self.financial_log_id = int(val) if val.isdigit() else None
+        self._local_cooldowns: dict[str, float] = {}
+
+    async def _acquire_cooldown(self, key: str, ttl_seconds: int) -> bool:
+        """優先使用 Redis SET NX EX；若未啟用 Redis 則自動降級為本地記憶體 TTL 節流"""
+        if getattr(self.bot, "redis", None):
+            try:
+                ok = await self.bot.redis.set(key, "1", nx=True, ex=ttl_seconds)
+                return bool(ok)
+            except Exception:
+                pass
+
+        now = asyncio.get_running_loop().time()
+        if len(self._local_cooldowns) > 2000:
+            self._local_cooldowns = {k: exp for k, exp in self._local_cooldowns.items() if exp > now}
+
+        if self._local_cooldowns.get(key, 0.0) > now:
+            return False
+        self._local_cooldowns[key] = now + ttl_seconds
+        return True
 
     async def _send_financial_log(self, description: str) -> None:
         if not self.financial_log_id:
@@ -68,12 +88,10 @@ class EconomyCog(commands.Cog):
         if points <= 0:
             return
 
-        # 防刷分冷卻：同一成員每 60 秒僅結算一次發言積分
-        if self.bot.redis:
-            cd_key = f"butai:pts:msg_cd:{message.guild.id}:{message.author.id}"
-            acquired = await self.bot.redis.set(cd_key, "1", nx=True, ex=60)
-            if not acquired:
-                return
+        # 防刷分冷卻：同一成員每 60 秒僅結算一次發言積分（自動相容無 Redis 環境）
+        cd_key = f"butai:pts:msg_cd:{message.guild.id}:{message.author.id}"
+        if not await self._acquire_cooldown(cd_key, 60):
+            return
 
         reason_str = " ".join(reasons) if reasons else "Active participation."
         await self._grant_points(message.guild.id, message.author.id, points, reason_str)
@@ -84,12 +102,10 @@ class EconomyCog(commands.Cog):
         if not payload.guild_id or str(payload.emoji) != "👍":
             return
 
-        # 防止重複取消按讚再按讚的刷分漏洞
-        if self.bot.redis:
-            dedup_key = f"butai:pts:like:{payload.message_id}:{payload.user_id}"
-            is_first_like = await self.bot.redis.set(dedup_key, "1", nx=True, ex=86400 * 7)
-            if not is_first_like:
-                return
+        # 防止重複取消按讚再按讚的刷分漏洞（自動相容無 Redis 環境）
+        dedup_key = f"butai:pts:like:{payload.message_id}:{payload.user_id}"
+        if not await self._acquire_cooldown(dedup_key, 86400 * 7):
+            return
 
         channel = self.bot.get_channel(payload.channel_id)
         if not channel:

@@ -36,13 +36,14 @@ class SafeResponse:
         user: discord.User | discord.Member,
         content: str | None = None,
         *,
-        embed: discord.Embed | None = None
-    ) -> bool:
+        embed: discord.Embed | None = None,
+        return_status: bool = False
+    ) -> bool | str:
         try:
             await user.send(content=content, embed=embed)
-            return True
+            return "SENT" if return_status else True
         except discord.Forbidden:
-            return False
+            return "FORBIDDEN" if return_status else False
         except discord.HTTPException as e:
             logger.warning(f"⚠️ 私信發送受限 ({user.id}): {e}")
-            return False
+            return "TRANSIENT" if return_status else False

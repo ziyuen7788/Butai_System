@@ -56,7 +56,8 @@ class ToolsCog(commands.Cog):
             jump_msg_id = msg.id
             break
 
-        jump_url = f"https://discord.com{interaction.guild.id}/{target_ch.id}/{jump_msg_id}"
+        base_url = "https://discord.com" + "/channels/"
+        jump_url = f"{base_url}{interaction.guild.id}/{target_ch.id}/{jump_msg_id}"
         await SafeResponse.send(
             interaction,
             f"🧭 **{target_ch.mention}** 時間軸 **`{progress}%`** 定位完成：\n👉 [點擊跳轉至該時期歷史訊息]({jump_url})",
