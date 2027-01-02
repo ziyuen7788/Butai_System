@@ -4,25 +4,25 @@
 
 ## 1. 你的角色
 
-本專案由 Lead Maintainer 維護。所有其他開發參與者統稱 **Contributors（貢獻者）**。Contributors 透過 Pull Request、Issue、文件與測試參與；程式碼與文件以專案名義共同維護，不以個人作者身分標示。最終合併由 Lead Maintainer 決定。
+本專案由 Lead Maintainer 維護。所有其他開發參與者統稱 **Contributors（貢獻者）**。Contributors 以 `cogs/` 與 `services/` 的程式碼修改為主，並可為同一功能更新相關的 `tests/` 與 `docs/`；程式碼與文件以專案名義共同維護，不以個人作者身分標示。最終合併由 Lead Maintainer 決定。
 
 ## 2. 第一天閱讀順序
 
 1. `README.md`：專案用途、快速開始與文件導覽。
 2. `CONTRIBUTING.md`：檔案邊界、程式規則與提交流程。
-3. `docs/ARCHITECTURE.md`：目前架構、目標架構、依賴規則與核心流程。
+3. `docs/ARCHITECTURE.md`：目前架構、分層依賴規則與核心流程。
 4. `docs/MAINTAINER_GUIDE.md`：權限與治理原則。
 5. 涉及選舉功能時，再閱讀 `docs/ELECTION_PRIVACY.md`。
 
 ## 3. 專案架構速覽
 
-- `cogs/`：Discord 指令、View、事件監聽、embed 與背景排程；屬於 Discord 適配層。
+- `cogs/`：Discord 指令、View、事件監聽、embed 與背景排程；屬於 Discord 適配與流程編排層。
 - `services/`：純商業規則，不 import `discord`、`asyncpg`、`redis`，亦不進行網絡 I/O。
 - `core/`：權限守門、鎖、密鑰、審計、日誌與 migration 等跨模組基礎設施。
 - `schemas/`：按編號執行的資料庫 migration。
 - `tests/`：pytest 測試；目前單元測試主要使用假 DB／Redis，不需要連接正式環境。
 
-目前 `cogs/` 仍承擔一部分業務編排與 SQL，這屬於逐步演進中的現況。新增或重構功能時，應優先把可獨立測試的規則放入 `services/`，並避免新增跨 Cog 的內部依賴。
+在 Contributors 可修改的程式碼範圍內，只有 `cogs/` 可以 import Discord；`services/` 必須保持純邏輯。`main.py` 與 `core/` 屬 Lead Maintainer 的基礎設施，會使用 Discord 型別，這不屬於 Contributors 的程式碼範圍。
 
 ## 4. 本地環境
 
@@ -39,19 +39,18 @@ pytest -q
 ## 5. 你可以修改的地方
 
 - `cogs/`：新增或修改功能模組。
-- `services/`：新增純商業規則與其單元測試。
-- `schemas/`：新增獨立 migration；不要修改已被套用的舊 migration。
-- `tests/`：新增或補強測試。
-- `docs/` 與文件：修正文件、補充說明。
+- `services/`：新增純商業規則。
+- `tests/`：為同一功能的修改新增或補強測試。
+- `docs/` 與文件：同步修正相關說明。
 
-## 6. 受保護路徑
+## 6. 由 Lead Maintainer 管理的路徑
 
-以下路徑屬受保護範圍，Contributors 不應自行修改：
+以下路徑由 Lead Maintainer 管理，Contributors 不應自行修改：
 
 - `main.py`
 - `core/`
 - `cogs/system_admin.py`
-- `schemas/01_rbac.sql`
+- `schemas/`
 - `requirements.txt`
 
 如確有需要，請先開 Issue 或在 Draft PR 中與 Lead Maintainer 討論；由 Lead Maintainer 實作或明確同意後才可變更。`cogs/` 之間不得互相 import，也不得依賴其他 Cog 的內部方法。
@@ -63,9 +62,9 @@ pytest -q
 - 為現有行為補測試，特別是失敗路徑與邊界條件。
 - 修正文件與程式不一致之處。
 - 把一個小型純規則由 `cogs/` 抽到 `services/`，並補上單元測試。
-- 新增一個獨立的 schema migration，例如補上高頻查詢的索引。
+- 將現有 Cog 的流程拆出可獨立測試的規則，並保持原有 Discord 介面不變。
 
-第一個 PR 不應直接改動權限模型、正式環境設定、`core/` 或 `cogs/system_admin.py`。
+第一個 PR 不應直接改動權限模型、正式環境設定、`core/`、`schemas/` 或 `cogs/system_admin.py`。
 
 ## 8. 提交與審查流程
 
@@ -79,7 +78,7 @@ pytest -q
 
 - 有測試覆蓋新增或修改的行為。
 - 沒有寫死個人 ID、憑證、密鑰或頻道 ID。
-- 沒有修改未經允許的受保護路徑。
+- 沒有修改由 Lead Maintainer 管理的路徑。
 - 涉及權限或資料變更時，已留下審計紀錄並在需要時清除相關快取。
 - PR 說明清楚，變更範圍可以獨立審查。
 - 已在本地執行測試，並在 PR 中附上結果。
@@ -107,6 +106,6 @@ pytest -q
 - [ ] 已閱讀 `README.md`、`CONTRIBUTING.md` 與 `docs/ARCHITECTURE.md`。
 - [ ] 已建立本地虛擬環境並成功執行 `pytest -q`。
 - [ ] 已了解 `cogs/`、`services/`、`core/`、`schemas/` 與 `tests/` 的分工。
-- [ ] 已確認受保護路徑及不可直接修改的檔案。
+- [ ] 已確認哪些路徑由 Lead Maintainer 管理。
 - [ ] 已選定一個低風險的第一個 Issue 或 PR。
 - [ ] 已知道遇到權限、安全或架構問題時要找 Lead Maintainer。

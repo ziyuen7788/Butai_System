@@ -8,8 +8,9 @@
 
 ## 檔案異動邊界
 
-- **允許新增與修改**：`cogs/` 新增外掛、`services/` 新增純邏輯、`schemas/` 新增獨立資料表、`tests/` 新增測試。
-- **受保護路徑（Contributors 不得自行修改）**：`main.py`、`core/`、`cogs/system_admin.py`、`schemas/01_rbac.sql`、`requirements.txt`。如確有需要，應由 Lead Maintainer 處理或事先取得明確同意。
+- **主要程式碼範圍**：`cogs/` 與 `services/`。Contributors 的產品程式碼修改以這兩個目錄為限。
+- **配套修改**：與該功能直接相關的 `tests/` 與 `docs/` 可在同一個 Pull Request 中一併更新。
+- **由 Lead Maintainer 管理的路徑**：`schemas/`、`main.py`、`core/`、`cogs/system_admin.py`、`requirements.txt`。Contributors 不應自行修改；如確有需要，請先開 Issue 或在 Draft PR 中討論，由 Lead Maintainer 實作或明確同意後才可變更。
 
 ## 程式碼設計規則
 
@@ -19,7 +20,7 @@
    - **公開／唯讀查詢指令（明確豁免 RBAC 表）**：如 `/config_status`、`/help`、`/ping`、`/points`、`/back_to_top`、`/election_list`、`/sticky_inspect`，允許全服成員查詢；若內含破壞性互動元件（如 `/config_status` 的一鍵重設選單），須在互動回調中強制驗證 `Core Administrator DC`。
 2. **高併發按鈕加鎖**：涉及投票、登記或狀態變更的按鈕必須使用 `async with interaction.client.lock.acquire(...)` 防止連點。
 3. **外掛零耦合**：`cogs/` 之間不得互相 `import`；跨模組連動優先透過 `services/`、`core/` 或 `bot.dispatch()`，不得依賴其他 cog 的內部實作。
-4. **分層純淨化**：`services/` 只能放純函式與商業規則，不得 `import discord`、`asyncpg`、`redis`，也不得進行網絡 I/O；Discord 適配留在 `cogs/`，跨模組基礎設施放在 `core/`。需要 Discord 型別的共用元件（例如日誌發送）不得放在 `services/`。
+4. **分層純淨化**：`services/` 只能放純函式與商業規則，不得 `import discord`、`asyncpg`、`redis`，也不得進行網絡 I/O。在 Contributors 可修改的程式碼範圍內，只有 `cogs/` 可以 import Discord；`main.py` 與 `core/` 屬 Lead Maintainer 的啟動及基礎設施範圍，可以使用 Discord 型別。
 5. **防風控與記憶體安全**：回覆與私信統一使用 `SafeResponse`；批次操作必須使用串流與節流，不得將大量訊息存入全域列表。
 
 ## 提交與審查
