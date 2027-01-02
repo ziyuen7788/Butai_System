@@ -7,7 +7,7 @@
 本專案由 Lead Maintainer 建立基礎架構，之後以 Contributors 共同參與的模式維護。
 
 - **Lead Maintainer**：負責架構決策、最終合併、正式環境設定、發布與指派 Contributors 的權限，並對外代表專案。
-- **Contributors（貢獻者）**：所有其他開發參與者，包括提交 Issue、Pull Request、文件與測試的人。Contributors 可依 Lead Maintainer 指派參與審查，最終合併由 Lead Maintainer 決定。
+- **Contributors（貢獻者）**：所有其他開發參與者。Contributors 的產品程式碼修改以 `cogs/` 與 `services/` 為限；同一功能的 `tests/` 與 `docs/` 可一併提交。Contributors 可依 Lead Maintainer 指派參與審查，最終合併由 Lead Maintainer 決定。
 
 程式碼與文件以專案名義共同維護，不以個人作者身分歸屬。
 
@@ -31,13 +31,13 @@
 
 ## 責任分層
 
-- `cogs/`：Discord 指令、UI、事件監聽、embed、權限互動與資料庫編排。
+- `cogs/`：Discord 指令、UI、事件監聽、embed、權限互動與資料庫流程編排；可 import `services/`、`core/` 與 `discord`。
 - `services/`：可獨立測試的純商業規則，不得 import `discord`、`asyncpg`、`redis`，也不進行網絡呼叫。
-- `core/`：跨模組基礎設施，例如 guards、鎖、密鑰、RBAC migration 與 logging。
+- `core/`：跨模組基礎設施，例如 guards、鎖、密鑰、RBAC migration 與 logging；可使用 Discord、PostgreSQL 與 Redis 型別。
 
 ## Pull Request 審查檢查清單
 
-- 未修改受保護路徑，或已取得 Lead Maintainer 明確同意。
+- 未修改由 Lead Maintainer 管理的路徑，或已取得 Lead Maintainer 明確同意。
 - 沒有寫死個人 ID、憑證或密鑰。
 - 管理指令已使用正確的 `@require_rbac` 葉節點指令名稱。
 - 權限變更後有清除相關快取。

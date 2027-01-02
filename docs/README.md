@@ -6,7 +6,7 @@
 
 - **[../README.md](../README.md)**：專案簡介、環境安裝與快速啟動指南。
 - **[ONBOARDING.md](ONBOARDING.md)**：給新 Contributors 的第一天閱讀順序、環境設定、第一個 PR 與安全邊界。
-- **[ARCHITECTURE.md](ARCHITECTURE.md)**：系統邊界、現況與目標架構圖、分層依賴規則與核心流程。
+- **[ARCHITECTURE.md](ARCHITECTURE.md)**：系統邊界、架構圖、分層依賴規則與核心流程。
 
 ## 2. 開發與協作規範
 
